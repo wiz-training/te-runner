@@ -45,7 +45,7 @@ jobs:
       summary: ${{ steps.reap.outputs.summary }}
     env:
       # One line and one secret pair per tenant; the tag swept is tid:<key lower-cased>.
-      REAP_TENANTS: TBCMP,TE
+      REAP_TENANTS: TBCMP,TE,WIZLABS
     steps:
       - name: check confirm
         env:
@@ -82,6 +82,8 @@ jobs:
           WIZ_TBCMP_CLIENT_SECRET: ${{ secrets.WIZ_TBCMP_CLIENT_SECRET }}
           WIZ_TE_CLIENT_ID: ${{ secrets.WIZ_TE_CLIENT_ID }}
           WIZ_TE_CLIENT_SECRET: ${{ secrets.WIZ_TE_CLIENT_SECRET }}
+          WIZ_WIZLABS_CLIENT_ID: ${{ secrets.WIZ_WIZLABS_CLIENT_ID }}
+          WIZ_WIZLABS_CLIENT_SECRET: ${{ secrets.WIZ_WIZLABS_CLIENT_SECRET }}
           REAP_SESSIONS: ${{ inputs.sessions }}
           REAP_SESSIONS_TENANT: ${{ inputs.tenant }}
           EVENT_NAME: ${{ github.event_name }}
