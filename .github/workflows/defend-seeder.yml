@@ -1,0 +1,159 @@
+name: defend-seeder
+# Weekly live boot of te-defend-seeder (Sunday 03:00 UTC, ahead of canary.yml at 05:00 and
+# reap.yml at 06:00). Refreshes Wiz Defend telemetry on TE across CloudTrail, S3 Data, VPC Flow,
+# Route 53 DNS, and Runtime Sensor; lives here because te-defend-seeder is private and the org's
+# Actions minutes run on public repos.
+on:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: defend-seeder
+      cancel-in-progress: false
+    env:
+      LAB: te-defend-seeder
+    steps:
+      - name: paths
+        run: |
+          echo "WIZLAB_PLAY_DIR=$RUNNER_TEMP/wizlab-play-$LAB" >> "$GITHUB_ENV"
+          echo "SEEDER_STATE_DIR=$RUNNER_TEMP/seeder-state" >> "$GITHUB_ENV"
+      - name: check required secrets
+        env:
+          WIZ_LABS_GH_APP: ${{ secrets.WIZ_LABS_GH_APP }}
+          INSTRUQT_API: ${{ secrets.INSTRUQT_TOKEN }}
+        run: |
+          if [ -z "$WIZ_LABS_GH_APP" ]; then
+            echo "::error::missing secret WIZ_LABS_GH_APP (checks out te-labkit-v2)"
+            exit 1
+          fi
+          if [ -z "$INSTRUQT_API" ]; then
+            echo "::error::missing secret INSTRUQT_TOKEN"
+            exit 1
+          fi
+      - name: checkout te-runner
+        uses: actions/checkout@v5
+      - name: app token
+        id: app
+        uses: ./.github/actions/app-token
+        with:
+          app: ${{ secrets.WIZ_LABS_GH_APP }}
+      - name: checkout te-labkit-v2
+        uses: actions/checkout@v5
+        with:
+          repository: wiz-training/te-labkit-v2
+          token: ${{ steps.app.outputs.token }}
+          path: labkit
+      - name: setup python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: install playwright
+        run: |
+          pip install playwright==1.64.1
+          playwright install --with-deps chromium
+      - name: cache browser profile
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WIZLAB_PLAY_DIR }}
+          key: wizlab-play-te-defend-seeder-${{ github.run_id }}
+          restore-keys: |
+            wizlab-play-te-defend-seeder-
+      - name: clean
+        env:
+          INSTRUQT_API: ${{ secrets.INSTRUQT_TOKEN }}
+        run: |
+          python3 labkit/scripts/wizops play stop --lab "$LAB" || true
+      - name: boot
+        env:
+          INSTRUQT_API: ${{ secrets.INSTRUQT_TOKEN }}
+        run: |
+          mkdir -p "$SEEDER_STATE_DIR"
+          rc=0
+          python3 labkit/scripts/wizops play start --lab "$LAB" --timeout-s 2820 --grep "^SEED_" \
+            >"$SEEDER_STATE_DIR/attempt1.out" 2>"$SEEDER_STATE_DIR/attempt1.err" || rc=$?
+          cat "$SEEDER_STATE_DIR/attempt1.out"
+          cat "$SEEDER_STATE_DIR/attempt1.err" >&2
+          cp "$SEEDER_STATE_DIR/attempt1.out" "$SEEDER_STATE_DIR/boot.out"
+          cp "$SEEDER_STATE_DIR/attempt1.err" "$SEEDER_STATE_DIR/boot.err"
+          attempts=1
+          if [ "$rc" -eq 1 ] && grep -q "Lab failed to start" "$SEEDER_STATE_DIR/attempt1.err"; then
+            echo "attempt 1 hit Lab failed to start; retrying once" >&2
+            attempts=2
+            rc=0
+            python3 labkit/scripts/wizops play start --lab "$LAB" --timeout-s 2820 --grep "^SEED_" \
+              >"$SEEDER_STATE_DIR/attempt2.out" 2>"$SEEDER_STATE_DIR/attempt2.err" || rc=$?
+            cat "$SEEDER_STATE_DIR/attempt2.out"
+            cat "$SEEDER_STATE_DIR/attempt2.err" >&2
+            cp "$SEEDER_STATE_DIR/attempt2.out" "$SEEDER_STATE_DIR/boot.out"
+            cp "$SEEDER_STATE_DIR/attempt2.err" "$SEEDER_STATE_DIR/boot.err"
+          fi
+          printf '%s\n' "$rc" >"$SEEDER_STATE_DIR/boot.rc"
+          printf '%s\n' "$attempts" >"$SEEDER_STATE_DIR/boot.attempts"
+      - name: verdict
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+          state = pathlib.Path(os.environ["SEEDER_STATE_DIR"])
+          lab = os.environ.get("LAB", "te-defend-seeder")
+          rc = int((state / "boot.rc").read_text().strip())
+          attempts = int((state / "boot.attempts").read_text().strip())
+          out = (state / "boot.out").read_text() if (state / "boot.out").exists() else ""
+          err = (state / "boot.err").read_text().strip() if (state / "boot.err").exists() else ""
+          grep_lines = [ln[5:] for ln in out.splitlines() if ln.startswith("GREP=")]
+          kv = dict(ln.split("=", 1) for ln in grep_lines if "=" in ln)
+          m = re.search(r"count=(\d+)", kv.get("SEED_THREATS", ""))
+          n_threats = int(m.group(1)) if m else 0
+          if rc == 0 and kv.get("SEED_ARTEX") == "ok" and kv.get("SEED_LINUX") == "ok" and n_threats >= 1:
+              outcome = "ok"
+              if n_threats < 2:
+                  print(f"::warning::{lab} landed {n_threats} threat (expected 2: Artex + Linux)")
+          elif rc == 0:
+              outcome = "degraded"
+          else:
+              outcome = "error"
+          lines = [f"### Defend Seeder: `{lab}` — `{outcome}` (attempts: {attempts})", ""]
+          if grep_lines:
+              lines.extend(f"- `GREP={ln}`" for ln in grep_lines)
+          if err and outcome != "ok":
+              lines.extend(["", f"stderr: `{err.splitlines()[-1]}`"])
+          summary = "\n".join(lines) + "\n"
+          (state / "outcome").write_text(outcome)
+          (state / "summary.md").write_text(summary)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(summary)
+          print(summary, end="")
+          sys.exit(0 if outcome == "ok" else 1)
+          PY
+      - name: stop on failure
+        if: failure()
+        env:
+          INSTRUQT_API: ${{ secrets.INSTRUQT_TOKEN }}
+        run: |
+          python3 labkit/scripts/wizops play stop --lab "$LAB" || true
+      - name: report issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          outcome=$(cat "$SEEDER_STATE_DIR/outcome" 2>/dev/null || echo "")
+          case "$outcome" in
+            degraded|error) ;;
+            *) exit 0 ;;
+          esac
+          today=$(date -u +%Y-%m-%d)
+          gh label create defend-seeder --description "Weekly Defend seeder failure" --color d93f0b 2>/dev/null || true
+          existing=$(gh issue list --state open --label defend-seeder --search "\"on $LAB\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file "$SEEDER_STATE_DIR/summary.md"
+          else
+            gh issue create --label defend-seeder --title "defend-seeder $today: $outcome on $LAB" --body-file "$SEEDER_STATE_DIR/summary.md"
+          fi
