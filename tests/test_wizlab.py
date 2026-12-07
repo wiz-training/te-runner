@@ -111,7 +111,7 @@ class FakeWiz:
             raise AssertionError(f"undeclared GraphQL variable(s) {sorted(undeclared)} in {query!r}")
         return cleaned
 
-    def __call__(self, url, data, headers, attempts=3):
+    def __call__(self, url, data, headers, attempts=3, **_kw):
         if url == wz.auth_url() or url.endswith("/protocol/openid-connect/token"):
             self.mints += 1
             return {"access_token": _jwt(dc="dc", tid=self.tid, exp=int(wz.time.time()) + 3600)}
@@ -1458,6 +1458,37 @@ class ExitCodeContract(unittest.TestCase):
         self.assertEqual(cm.code, 3)
         self.assertEqual(op.call_count, 1)  # 4xx is not transient — no retry
 
+    def test_post_400_graphql_errors_unwrap_only_for_graphql(self):
+        payload = json.dumps({
+            "errors": [
+                {"message": 'Variable "$after" is never used.'},
+                {"message": 'Cannot query field "dashboardWidgets" on type "Query".'},
+            ]
+        }).encode()
+        op = mock.MagicMock(side_effect=urllib.error.HTTPError("u", 400, "bad", None, io.BytesIO(payload)))
+        with mock.patch.object(wz.urllib.request, "urlopen", op):
+            outcome, review = wz._reap_one("tok", "dc", "CreateDashboardWidget", "lab-s1-w", True)
+        self.assertEqual(outcome, wz.UNKNOWN)
+        self.assertIn("no handler", review)
+        self.assertIn("dashboardWidgets", review)
+        # Non-GraphQL callers (e.g. Okta, OAuth) still fail fast on HTTP 400 even with an errors key.
+        op_non_gql = mock.MagicMock(side_effect=urllib.error.HTTPError("u", 400, "bad", None, io.BytesIO(payload)))
+        with mock.patch.object(wz.urllib.request, "urlopen", op_non_gql), exits() as cm:
+            wz._post("https://x/", "d", {}, attempts=3)
+        self.assertEqual((cm.code, op_non_gql.call_count), (3, 1))
+        # Regular api() callers still fail fast with exit 3 on GraphQL HTTP 400 validation errors.
+        op_api = mock.MagicMock(side_effect=urllib.error.HTTPError("u", 400, "bad", None, io.BytesIO(payload)))
+        with mock.patch.object(_owner("token_and_dc"), "token_and_dc", return_value=("t", "dc", "tid")), \
+             mock.patch.object(wz.urllib.request, "urlopen", op_api), exits() as cm_api:
+            wz.api("query Q { dashboardWidgets { id } }", {})
+        self.assertEqual((cm_api.code, op_api.call_count), (3, 1))
+        # HTTP 400 with empty errors or non-JSON still dies even with graphql=True.
+        for bad in (b"not json", b'{"errors": []}'):
+            op_bad = mock.MagicMock(side_effect=urllib.error.HTTPError("u", 400, "bad", None, io.BytesIO(bad)))
+            with self.subTest(bad=bad), mock.patch.object(wz.urllib.request, "urlopen", op_bad), exits() as cm_bad:
+                wz._post("https://x/", "d", {}, attempts=3, graphql=True)
+            self.assertEqual((cm_bad.code, op_bad.call_count), (3, 1))
+
     def test_post_errors_never_print_the_query_string(self):
         url = "https://router.example/api/flo/abc/invoke?clientToken=s3cr3t"
         for side in (urllib.error.HTTPError(url, 400, "bad", None, io.BytesIO(b"nope")),
@@ -2357,6 +2388,20 @@ class ConnectorAndReaperSafety(unittest.TestCase):
             actions, alert = wz._reap_enumerate("tok", "dc", "lab-s1@example.com", 60)
         self.assertEqual(actions, [])
         self.assertIn("denied", alert)
+
+    def test_reap_enumeration_filters_success_user_account_and_pages_500(self):
+        seen = []
+
+        def fake_gql(_tok, _dc, qy, _vars=None):
+            seen.append(qy)
+            return {"auditLogEntries": {"nodes": [], "pageInfo": {"hasNextPage": False}}}, []
+
+        with mock.patch.object(_owner("_gql"), "_gql", fake_gql):
+            actions, alert = wz._reap_enumerate("tok", "dc", "lab-s1@example.com", 60)
+        self.assertEqual((actions, alert), ([], None))
+        self.assertIn("first: 500", seen[0])
+        self.assertIn("status: [SUCCESS]", seen[0])
+        self.assertIn("userType: [USER_ACCOUNT]", seen[0])
 
     def _reap(self, outcome_or_actions, sweep=None):
         """cmd_reap over one audit outcome, with the sweep stubbed out. Returns the exit code."""

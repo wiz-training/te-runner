@@ -165,9 +165,11 @@ def _input_name(d):
 
 def _audit_entries(send, minutes, mutations_only=True):
     """Every audit entry in the window, newest page first, via `send` (api or _gql). Returns (entries,
-    alert). The filter is a literal: `minutes` is an int and MUTATION an enum, neither user text."""
-    scope = "actionType: MUTATION, " if mutations_only else ""
-    qy = ("query Audit($after: String) { auditLogEntries(first: 100, after: $after, filterBy: { " + scope
+    alert). The filter is a literal: `minutes` is an int and the filter values are enums, never user
+    text. Scoping to SUCCESS + USER_ACCOUNT with first: 500 excludes service-account and failed-call
+    noise that otherwise pushes busy tenants past `_PAGE_CAP`."""
+    scope = "actionType: MUTATION, status: [SUCCESS], userType: [USER_ACCOUNT], " if mutations_only else ""
+    qy = ("query Audit($after: String) { auditLogEntries(first: 500, after: $after, filterBy: { " + scope
           + f"timestamp: {{ inLast: {{ amount: {int(minutes)}, unit: DurationFilterValueUnitMinutes }} }} }}) "
           "{ nodes { action actionType status timestamp performer { id name } actionParameters } "
           "pageInfo { hasNextPage endCursor } } }")
