@@ -125,12 +125,25 @@ def _claims(tok):
 
 def _err_body(e):
     try:
-        return e.read().decode(errors="replace")[:500]
+        return e.read().decode(errors="replace")
     except OSError as err:
         return f"<unreadable body: {type(err).__name__}: {err}>"
 
 
-def _post(url, data, headers, attempts=3):
+def _gql_400(code, raw, graphql):
+    """Wiz returns GraphQL validation failures (e.g. unknown Query fields) as HTTP 400 with a JSON
+    `errors` envelope rather than HTTP 200. Unwrap that for GraphQL callers so `_gql` can classify
+    schema misses instead of aborting the reap."""
+    if code != 400 or not graphql:
+        return None
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) and isinstance(obj.get("errors"), list) and obj["errors"] else None
+
+
+def _post(url, data, headers, attempts=3, graphql=False):
     # `attempts` is a SUBMISSION budget the caller owns, not a transport nicety: every failure counted
     # here (transport, 5xx/429, an undecodable body) leaves the outcome UNKNOWN, so resubmitting is only
     # safe when the request is. Retrying transient failures with backoff keeps a momentary Wiz blip from
@@ -150,7 +163,10 @@ def _post(url, data, headers, attempts=3):
                 raise ValueError(f"expected JSON object, got {type(obj).__name__}")
             return obj
         except urllib.error.HTTPError as e:
-            body = _err_body(e)
+            raw = _err_body(e)
+            if (parsed := _gql_400(e.code, raw, graphql)) is not None:
+                return parsed
+            body = raw[:500]
             if e.code < 500 and e.code != 429:
                 die(3, f"HTTP {e.code} from {shown}: {body}")
             last = f"HTTP {e.code} from {shown}: {body}"
@@ -255,8 +271,9 @@ def _err_text(e):
 
 
 def _gql_msg(errs):
-    """The first GraphQL error's message: the one line a tally or an alert carries."""
-    return _err_text(errs[0])
+    """All GraphQL error messages joined on one line: validation responses can put a secondary
+    symptom (e.g. unused $after) ahead of the root cause (Cannot query field)."""
+    return "; ".join(_err_text(e) for e in errs)
 
 
 def _paged(send, query, variables, field):
@@ -300,7 +317,7 @@ def _graphql(tok, dc, query, variables=None):
     body = {"query": query} if variables is None else {"query": query, "variables": variables}
     res = _post(api_url(dc), body,
                 {"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
-                attempts=_submissions(query))
+                attempts=_submissions(query), graphql=True)
     data, errors = res.get("data"), res.get("errors")
     if data is not None and not isinstance(data, dict):
         die(3, f"GraphQL data is not a JSON object: {type(data).__name__}")
