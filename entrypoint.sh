@@ -41,6 +41,38 @@ if [ -n "$dev_access" ]; then
   tmux new-session -d -s dev
 fi
 
+# Dev-only SSM hybrid activation (`TE_DEV_SSM=ssm:<region>:<activation_id>:<activation_code>`).
+# Outbound HTTPS 443 only (works from Cloudtop without Tailscale/VPN). The shape gate keeps a parked
+# placeholder (`off`) inert. AWS_* is scrubbed from the agent process so hybrid credentials do not
+# collide with the Instruqt leased sandbox account; commands source `$run_lab/lease.env` instead.
+case "${TE_DEV_SSM:-}" in ssm:*:*:*) ssm_dev=1 ;; *) ssm_dev= ;; esac
+if [ -n "$ssm_dev" ] && command -v amazon-ssm-agent >/dev/null 2>&1; then
+  IFS=: read -r _ ssm_region ssm_id ssm_code <<EOF
+$TE_DEV_SSM
+EOF
+  if [ -n "$ssm_region" ] && [ -n "$ssm_id" ] && [ -n "$ssm_code" ]; then
+    ssm_log=${SSM_LOG_DIR:-/var/log}/ssm-dev.log
+    python3 - "$run_lab/lease.env" <<'PYEOF'
+import os, shlex, sys
+prefixes = ("AWS_", "WIZ_", "INSTRUQT_", "OKTA_", "ARM_", "GOOGLE_")
+lines = [
+    f"export {k}={shlex.quote(v)}\n"
+    for k, v in sorted(os.environ.items())
+    if k.startswith(prefixes) and v != ""
+]
+path = sys.argv[1]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as fh:
+    fh.writelines(lines)
+PYEOF
+    env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_PROFILE -u AWS_DEFAULT_REGION \
+      amazon-ssm-agent -register -code "$ssm_code" -id "$ssm_id" -region "$ssm_region" -y \
+      >>"$ssm_log" 2>&1 \
+      && env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_PROFILE -u AWS_DEFAULT_REGION \
+        amazon-ssm-agent >>"$ssm_log" 2>&1 &
+  fi
+fi
+
 # Log the native CLIs in from the lease env (terraform-standard names) so gcloud/az work like the
 # AWS CLI does. Best-effort: a CLI login failing must not stop the grader. AWS needs nothing — the
 # CLI reads AWS_* directly. A secret reaches its CLI through a 0600 file, never argv (readable from

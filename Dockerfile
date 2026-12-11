@@ -64,6 +64,18 @@ RUN ARCH=$(dpkg --print-architecture) && TSVER=1.102.3 && \
     mv "/tmp/tailscale_${TSVER}_${ARCH}/tailscale" "/tmp/tailscale_${TSVER}_${ARCH}/tailscaled" /usr/local/bin/ && \
     rm -rf /tmp/ts.tgz "/tmp/tailscale_${TSVER}_${ARCH}"
 
+# AWS SSM Agent (dev-only HTTPS 443 hybrid activation for Cloudtop / VPN-less operator hosts;
+# entrypoint starts it only when TE_DEV_SSM=ssm:<region>:<id>:<code> is injected).
+RUN ARCH=$(dpkg --print-architecture) && SSMVER=3.3.5828.0 && \
+    case "$ARCH" in \
+      amd64) SHA=7894f86a1d19dda791394ebc651daaa51d3d2c36a9d53a20f98adaf1b386d92f ;; \
+      arm64) SHA=64603ccf972aef845556bc602a4821505de7ebfe3dfc8f798c21319e08c5dab6 ;; \
+      *) echo "no amazon-ssm-agent hash for $ARCH" >&2; exit 1 ;; \
+    esac && \
+    curl -sSfL "https://s3.amazonaws.com/ec2-downloads-windows/SSMAgent/${SSMVER}/debian_${ARCH}/amazon-ssm-agent.deb" -o /tmp/ssm.deb && \
+    echo "$SHA  /tmp/ssm.deb" | sha256sum -c - && \
+    dpkg -i /tmp/ssm.deb && rm -f /tmp/ssm.deb
+
 # wizcli: the grader runs Wiz Code scans for code-scan labs (publishes the session-tagged CICDScan a
 # check grades). Wiz names linux-amd64/arm64, matching dpkg --print-architecture.
 RUN ARCH=$(dpkg --print-architecture) && WIZCLI=1.79.0 && \
