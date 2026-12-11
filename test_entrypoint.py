@@ -403,5 +403,71 @@ class LearnerCloudAuth(unittest.TestCase):
         self.assertEqual(self._boot(both_env, True, home_is_learner=True), [])
 
 
+class SsmDevAccess(unittest.TestCase):
+    """`TE_DEV_SSM=ssm:<region>:<id>:<code>` writes `0600` `$run_lab/lease.env` and registers
+    `amazon-ssm-agent` with leased `AWS_*` scrubbed so hybrid creds do not collide with the sandbox account."""
+
+    def _boot(self, dev_ssm_value):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            run_lab = tmp / "run" / "lab"
+            log_dir = tmp / "log"
+            log_dir.mkdir()
+            calls = tmp / "ssm_calls"
+            calls.touch()
+            stub = tmp / "amazon-ssm-agent"
+            stub.write_text(
+                "#!/bin/sh\n"
+                "printf 'ARGS=%s AWS_KEY=%s\\n' \"$*\" \"${AWS_ACCESS_KEY_ID:-unset}\" >> \"$SSM_CALLS\"\n"
+                "exit 0\n"
+            )
+            stub.chmod(0o755)
+            clean = {k: v for k, v in os.environ.items()
+                     if not k.startswith(("GOOGLE_", "ARM_", "TS_", "TE_DEV_", "AWS_", "WIZ_"))}
+            env = {
+                **clean,
+                "RUN_LAB_DIR": str(run_lab),
+                "SSM_LOG_DIR": str(log_dir),
+                "SSM_CALLS": str(calls),
+                "PATH": f"{tmp}:{os.environ['PATH']}",
+                "TE_DEV_SSM": dev_ssm_value,
+                "AWS_ACCESS_KEY_ID": "AKIA_SANDBOX",
+                "GOOGLE_CREDENTIALS": '{"type":"service_account","k":"v"}',
+                "WIZ_TENANT": "TE",
+            }
+            r = subprocess.run(["/bin/sh", str(ROOT / "entrypoint.sh"), "true"], env=env,
+                               capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # Wait briefly for backgrounded register+start subshell to flush calls
+            import time
+            for _ in range(20):
+                if len(calls.read_text().splitlines()) >= 2 or not dev_ssm_value.startswith("ssm:"):
+                    break
+                time.sleep(0.05)
+            lease_env = run_lab / "lease.env"
+            return (
+                calls.read_text().splitlines(),
+                lease_env.read_text() if lease_env.is_file() else None,
+                stat.S_IMODE(lease_env.stat().st_mode) if lease_env.is_file() else None,
+            )
+
+    def test_parked_and_empty_values_are_inert(self):
+        for val in ("", "off", "ssm:missing"):
+            with self.subTest(val=val):
+                lines, lease_text, _ = self._boot(val)
+                self.assertEqual(lines, [])
+                self.assertIsNone(lease_text)
+
+    def test_valid_token_registers_with_aws_scrubbed_and_writes_0600_lease_env(self):
+        lines, lease_text, mode = self._boot("ssm:us-east-1:act-123:code-xyz")
+        self.assertEqual(mode, 0o600)
+        self.assertIn("export AWS_ACCESS_KEY_ID=AKIA_SANDBOX", lease_text)
+        self.assertIn("export WIZ_TENANT=TE", lease_text)
+        self.assertNotIn("TE_DEV_SSM", lease_text)
+        self.assertEqual(len(lines), 2, lines)
+        self.assertEqual(lines[0], "ARGS=-register -code code-xyz -id act-123 -region us-east-1 -y AWS_KEY=unset")
+        self.assertEqual(lines[1], "ARGS= AWS_KEY=unset")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
