@@ -100,7 +100,7 @@ def _reap_service_account(tok, dc, h, rid, name):
         # Nothing left that can delete this record, so blocking would retain the user forever with no
         # pass able to clear it. UNKNOWN reports the residue without holding the handle.
         return UNKNOWN, f"orphaned CLI service account; owning deployment {dep!r} is absent"
-    return _delete_verified(tok, dc, h, name, core._delete_doc("deleteCliDeployment", "id"), owner["id"],
+    return _delete_verified(tok, dc, h, rid, name, core._delete_doc("deleteCliDeployment", "id"), owner["id"],
                             "still present after deleting its CLI deployment")
 
 
@@ -115,7 +115,7 @@ def _reap_integration_or_uniform(tok, dc, h, rid, name):
     owner = ((data.get("serviceAccount") or {}).get("integration")) or {}
     if not owner.get("id"):
         return _reap_delete_uniform(tok, dc, h, rid, name)
-    return _delete_verified(tok, dc, h, name, core._delete_doc("deleteIntegration"), owner["id"],
+    return _delete_verified(tok, dc, h, rid, name, core._delete_doc("deleteIntegration"), owner["id"],
                             f"still present after deleting its integration {owner.get('name')!r}")
 
 
@@ -201,27 +201,26 @@ def _reap_list(tok, dc, h, name):
 
 
 def _reap_find(tok, dc, h, name):
-    # Returns (id_if_exactly_one, exact_count, error). Exact-name guard is load-bearing: list filters
-    # are substring, so a shared tenant demands ==1 before delete — over the WHOLE list, never a page.
+    # Returns (exact_ids, error). List filters are substring, so exact-name match runs over every page.
     nodes, err = _reap_list(tok, dc, h, name)
     if err:
-        return None, None, err
-    exact = [n for n in nodes if n.get("name") == name]
-    return (exact[0]["id"] if len(exact) == 1 else None), len(exact), None
+        return None, err
+    return [n["id"] for n in nodes if n.get("name") == name], None
 
 
-def _delete_verified(tok, dc, h, name, doc, oid, residue):
-    """Send delete document `doc` for `oid`, then prove `name` gone by re-lookup: the mutation can report
+def _delete_verified(tok, dc, h, rid, name, doc, oid, residue):
+    """Send delete document `doc` for `oid`, then prove `rid` gone by re-lookup: the mutation can report
     success without removing the record, and a refusal whose record is gone anyway is still REMOVED.
     `residue` names what is left when the lookup still finds it and the mutation gave no reason."""
     _d, derr = core._gql(tok, dc, doc, {"id": oid})
-    if _reap_find(tok, dc, h, name)[1] == 0:
+    ids, err = _reap_find(tok, dc, h, name)
+    if err is None and rid not in ids:
         return REMOVED, None
     return FAILED, core._gql_msg(derr) if derr else residue
 
 
 def _reap_delete_uniform(tok, dc, h, rid, name):
-    return _delete_verified(tok, dc, h, name, core._delete_doc(h["delete"]), rid, "still present after delete")
+    return _delete_verified(tok, dc, h, rid, name, core._delete_doc(h["delete"]), rid, "still present after delete")
 
 
 def _reap_delete(tok, dc, h, rid, name):
@@ -234,6 +233,23 @@ def _reap_delete(tok, dc, h, rid, name):
 
 
 _SCHEMA_ERR = ("no such field", "no such list field", "cannot query field", "not defined by type", "unknown argument")
+_OUTCOME_RANK = (ABSENT, REMOVED, UNKNOWN, DEFERRED, OPERATOR, FAILED)
+
+
+def _reap_delete_ids(tok, dc, h, action, x, ids, name, commit):
+    if not commit:
+        for rid in ids:
+            print(f"DRY-RUN would delete {x} {name!r} ({rid[:8]}{', soft' if h['soft'] else ''})")
+        return REMOVED, None
+    worst, reviews = ABSENT, []
+    for rid in ids:
+        outcome, detail = _reap_delete(tok, dc, h, rid, name)
+        print(f"{outcome} {x} {name!r}" + (f" ({detail})" if detail else ""))
+        if _OUTCOME_RANK.index(outcome) > _OUTCOME_RANK.index(worst):
+            worst = outcome
+        if outcome in _REAP_NEEDS_REVIEW:
+            reviews.append(f"{outcome.upper()} {action} {name!r}" + (f": {detail}" if detail else ""))
+    return worst, ("\n".join(reviews) if reviews else None)
 
 
 def _reap_one(tok, dc, action, name, commit, stem=""):
@@ -243,30 +259,22 @@ def _reap_one(tok, dc, action, name, commit, stem=""):
     if not name:
         return UNKNOWN, f"UNKNOWN {action}: no name in input — manual review"
     h = _reap_handler(x)
-    rid, count, err = _reap_find(tok, dc, h, name)
+    ids, err = _reap_find(tok, dc, h, name)
     if err:
         if any(s in err.lower() for s in _SCHEMA_ERR):
             return UNKNOWN, f"UNKNOWN {action} {name!r}: no handler ({err})"
         return FAILED, f"FAILED {action} {name!r}: {err}"
-    if count == 0:
+    if not ids:
         # Steady state, not a failure: a previous run reaped it (the reap window overlaps by design)
         # or the learner deleted it themselves. The audit entry survives the resource either way.
         print(f"absent {x} {name!r}")
         return ABSENT, None
-    if count > 1:
-        return FAILED, f"FAILED {action} {name!r}: matched {count}, need exactly 1 — skipping"
     if not core._owned(name, stem):
-        # Audit entries carry `actionParameters = {input, selection}` with no created id (measured
-        # 2026-10-27), so deleting a non-stem name by exact match could delete another learner's object.
-        return UNKNOWN, f"REVIEW audit-only {x} {name!r} ({rid[:8]}): not stem-owned, left in place"
-    if not commit:
-        print(f"DRY-RUN would delete {x} {name!r} ({rid[:8]}{', soft' if h['soft'] else ''})")
-        return REMOVED, None
-    outcome, detail = _reap_delete(tok, dc, h, rid, name)
-    print(f"{outcome} {x} {name!r}" + (f" ({detail})" if detail else ""))
-    if outcome not in _REAP_NEEDS_REVIEW:
-        return outcome, None
-    return outcome, f"{outcome.upper()} {action} {name!r}" + (f": {detail}" if detail else "")
+        # Audit entries carry `actionParameters = {input, selection}` with no created id, so deleting
+        # a non-stem name by exact match could delete another learner's object regardless of count.
+        tag = ids[0][:8] if len(ids) == 1 else f"{len(ids)} matches"
+        return UNKNOWN, f"REVIEW audit-only {x} {name!r} ({tag}): not stem-owned, left in place"
+    return _reap_delete_ids(tok, dc, h, action, x, ids, name, commit)
 
 
 def _reap_sweep_type(tok, dc, x, stem, commit):

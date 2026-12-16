@@ -2201,19 +2201,44 @@ class ConnectorAndReaperSafety(unittest.TestCase):
     HANDLER: typing.ClassVar = {"list": "reports", "filter": "search", "delete": "deleteReport",
                                 "soft": False, "deleter": None}
 
-    def test_reap_one_refuses_ambiguous_match(self):
-        # Shared-tenant safety: >1 name match must skip, never delete — even with --commit.
+    def test_reap_one_leaves_non_stem_duplicates_unknown_and_deletes_stem_duplicates(self):
+        # Non-stem duplicates are left in place as UNKNOWN (never deleted, never blocking user reap);
+        # stem-owned duplicates all belong to this session and are deleted individually by id.
         with mock.patch.object(_owner("_reap_handler"), "_reap_handler", return_value=self.HANDLER), \
-             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, 2, None)):
-            outcome, review = wz._reap_one("tok", "dc", "CreateServiceAccount", "lab-s1-sa", True)
-        self.assertEqual(outcome, wz.FAILED)  # the resource is still there
-        self.assertIn("matched 2", review)
+             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(["r1", "r2"], None)), \
+             mock.patch.object(_owner("_reap_delete"), "_reap_delete") as dele:
+            outcome, review = wz._reap_one("tok", "dc", "CreateReport", "labuser738878 report", True, "lab-s1")
+        self.assertEqual(outcome, wz.UNKNOWN)
+        self.assertIn("REVIEW audit-only Report 'labuser738878 report' (2 matches): not stem-owned", review)
+        dele.assert_not_called()
+
+        live = ["id1", "id2"]
+
+        def fake_gql(_tok, _dc, _doc, variables):
+            live.remove(variables["id"])
+            return {}, []
+
+        with mock.patch.object(_owner("_reap_handler"), "_reap_handler", return_value=self.HANDLER), \
+             mock.patch.object(_owner("_reap_find"), "_reap_find", side_effect=lambda *_a: (list(live), None)), \
+             mock.patch.object(_owner("_gql"), "_gql", side_effect=fake_gql), \
+             contextlib.redirect_stdout(io.StringIO()):
+            outcome, review = wz._reap_one("tok", "dc", "CreateReport", "lab-s1-r", True, "lab-s1")
+        self.assertEqual((outcome, review, live), (wz.REMOVED, None, []))
+
+        with mock.patch.object(_owner("_reap_handler"), "_reap_handler", return_value=self.HANDLER), \
+             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(["id1", "id2"], None)), \
+             mock.patch.object(_owner("_reap_delete"), "_reap_delete",
+                               side_effect=[(wz.REMOVED, None), (wz.FAILED, "denied")]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            outcome, review = wz._reap_one("tok", "dc", "CreateReport", "lab-s1-r", True, "lab-s1")
+        self.assertEqual(outcome, wz.FAILED)
+        self.assertIn("denied", review)
 
     def test_reap_one_treats_an_already_gone_resource_as_absent(self):
         # The reap window overlaps by design, so a second pass over a reaped session finds the audit
         # Create with no resource behind it. That must not need review, and must not keep the user.
         with mock.patch.object(_owner("_reap_handler"), "_reap_handler", return_value=self.HANDLER), \
-             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, 0, None)):
+             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=([], None)):
             self.assertEqual(wz._reap_one("tok", "dc", "CreateReport", "lab-s1-r", True), (wz.ABSENT, None))
 
     def test_an_unhandled_type_is_unknown_and_does_not_block(self):
@@ -2222,13 +2247,13 @@ class ConnectorAndReaperSafety(unittest.TestCase):
         # non-schema lookup error on a handled type is FAILED so the session is retried.
         for schema_err in ("no such field", "no such list field", 'Cannot query field "widgets" on type "Query".'):
             with mock.patch.object(_owner("_reap_handler"), "_reap_handler", return_value=self.HANDLER), \
-                 mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, None, schema_err)):
+                 mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, schema_err)):
                 outcome, review = wz._reap_one("tok", "dc", "CreateWidget", "lab-s1-w", True)
             self.assertEqual(outcome, wz.UNKNOWN)
             self.assertIn("no handler", review)
             self.assertEqual(wz._reap_exit(wz.Counter({wz.UNKNOWN: 1})), 0)
         with mock.patch.object(_owner("_reap_handler"), "_reap_handler", return_value=self.HANDLER), \
-             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, None, "Internal server error")):
+             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, "Internal server error")):
             outcome, review = wz._reap_one("tok", "dc", "CreateReport", "lab-s1-r", True)
         self.assertEqual(outcome, wz.FAILED)
         self.assertIn("Internal server error", review)
@@ -2310,7 +2335,7 @@ class ConnectorAndReaperSafety(unittest.TestCase):
             return {}, None
 
         with mock.patch.object(_owner("_gql"), "_gql", side_effect=_gql), \
-             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, 0, None)):
+             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=([], None)):
             outcome, detail = wz._reap_service_account("tok", "dc", self.SA_HANDLER, "sa1", name)
         self.assertEqual((outcome, detail), (wz.REMOVED, None))
         self.assertTrue(any("deleteCliDeployment" in q for q in sent))
@@ -2340,7 +2365,7 @@ class ConnectorAndReaperSafety(unittest.TestCase):
             return {}, None
 
         with mock.patch.object(_owner("_gql"), "_gql", side_effect=_gql), \
-             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, 0, None)):
+             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=([], None)):
             outcome, detail = wz._reap_service_account("tok", "dc", self.SA_HANDLER, "sa1",
                                                        "lab-s1-mcp_" + "a" * 36)
         self.assertEqual((outcome, detail), (wz.REMOVED, None))
@@ -2373,7 +2398,7 @@ class ConnectorAndReaperSafety(unittest.TestCase):
             return {}, None
 
         with mock.patch.object(_owner("_gql"), "_gql", side_effect=_gql), \
-             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, 0, None)):
+             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=([], None)):
             outcome, detail = wz._reap_service_account("tok", "dc", self.SA_HANDLER, "sa1", name)
         self.assertEqual((outcome, detail, cursors), (wz.REMOVED, None, [None, "c1"]))
 
@@ -2560,7 +2585,7 @@ class ConnectorAndReaperSafety(unittest.TestCase):
         self.assertEqual(self._reap(wz.OPERATOR, sweep=wz.Counter({wz.DEFERRED: 1})), 5)
 
     def test_reap_one_reports_failed_when_delete_does_not_remove_resource(self):
-        found = [("id1", 1, None), ("id1", 1, None)]
+        found = [(["id1"], None), (["id1"], None)]
         with mock.patch.object(_owner("_reap_handler"), "_reap_handler", return_value=self.HANDLER), \
              mock.patch.object(_owner("_reap_find"), "_reap_find", side_effect=found), \
              mock.patch.object(_owner("_gql"), "_gql", return_value=({}, [{"message": "denied"}])):
@@ -2577,7 +2602,7 @@ class ConnectorAndReaperSafety(unittest.TestCase):
             return {}, []
 
         with mock.patch.object(_owner("_gql"), "_gql", gql), \
-             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(None, 0, None)):
+             mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=([], None)):
             outcome, _ = wz._reap_delete_uniform("tok", "dc", self.HANDLER, hostile, "lab-s1-report")
         self.assertEqual(outcome, wz.REMOVED)
         (query, variables), = sent
@@ -2593,10 +2618,10 @@ class ConnectorAndReaperSafety(unittest.TestCase):
             ("CreateReport", "old"),
         ]
         found = [
-            ("rep-own-123456", 1, None),
-            ("rep-q3-987654", 1, None),
-            ("rep-sib-abcdef", 1, None),
-            (None, 0, None),
+            (["rep-own-123456"], None),
+            (["rep-q3-987654"], None),
+            (["rep-sib-abcdef"], None),
+            ([], None),
         ]
         deleted = []
         out, err = io.StringIO(), io.StringIO()
@@ -2927,11 +2952,11 @@ class Pagination(unittest.TestCase):
             tally = wz._reap_sweep_type("tok", "dc", "Report", "lab-s1", True)
         self.assertEqual(tally, wz.Counter({wz.FAILED: 1}))
 
-    def test_the_exact_one_guard_counts_across_pages(self):
+    def test_reap_find_collects_exact_matches_across_pages(self):
         gql, _ = self._gql_pages([{"id": "a", "name": "lab-s1-r"}], [{"id": "b", "name": "lab-s1-r"}])
         with mock.patch.object(_owner("_gql"), "_gql", side_effect=gql):
-            rid, count, err = wz._reap_find("tok", "dc", self.HANDLER, "lab-s1-r")
-        self.assertEqual((rid, count, err), (None, 2, None))
+            ids, err = wz._reap_find("tok", "dc", self.HANDLER, "lab-s1-r")
+        self.assertEqual((ids, err), (["a", "b"], None))
 
     def test_audit_enumeration_stops_at_the_cap_with_an_alert(self):
         def gql(tok, dc, q, v=None):
