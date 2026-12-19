@@ -2234,6 +2234,64 @@ class ConnectorAndReaperSafety(unittest.TestCase):
         self.assertEqual(outcome, wz.FAILED)
         self.assertIn("denied", review)
 
+    def test_reap_one_accepts_unique_labuser_prefix_and_rejects_other_non_stem(self):
+        """External tracks log in as lab-<sid>@ and name objects labuser<6 digits> with `-`, `_`, ` `,
+        or end; only a unique match deletes, preventing deletion of ad-hoc names or 6-digit collisions."""
+        cases = [
+            ("labuser123456", ["r1"], wz.REMOVED),
+            ("labuser123456-aws", ["r1"], wz.REMOVED),
+            ("labuser123456_cli", ["r1"], wz.REMOVED),
+            ("labuser123456 report", ["r1"], wz.REMOVED),
+            ("labuser123456-aws", ["r1", "r2"], wz.UNKNOWN),
+            ("labuser12345-aws", ["r1"], wz.UNKNOWN),
+            ("labuser1234567-aws", ["r1"], wz.UNKNOWN),
+            ("labuser123456extra", ["r1"], wz.UNKNOWN),
+            ("test1219", ["r1"], wz.UNKNOWN),
+        ]
+        for name, ids, expected in cases:
+            with self.subTest(name=name, count=len(ids)), \
+                 mock.patch.object(_owner("_reap_handler"), "_reap_handler", return_value=self.HANDLER), \
+                 mock.patch.object(_owner("_reap_find"), "_reap_find", return_value=(ids, None)), \
+                 mock.patch.object(_owner("_reap_delete"), "_reap_delete", return_value=(wz.REMOVED, None)) as dele, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                outcome, review = wz._reap_one("tok", "dc", "CreateReport", name, True, "lab-s1")
+            self.assertEqual(outcome, expected)
+            if expected == wz.REMOVED:
+                dele.assert_called_once_with("tok", "dc", self.HANDLER, "r1", name)
+                self.assertIsNone(review)
+            else:
+                dele.assert_not_called()
+                self.assertIn("not stem-owned", review)
+
+    def test_reap_overrides_cover_service_account_v2_and_cicd_scan_policy(self):
+        """`CreateServiceAccountV2` writes a standard ServiceAccount (no `*V2` list/delete fields), and
+        `cicdScanPolicies` uses lowercase `cicd` with `deleteCICDScanPolicy` returning `{ id }`."""
+        sa_v2 = wz._reap_handler("ServiceAccountV2")
+        self.assertEqual((sa_v2["list"], sa_v2["filter"], sa_v2["delete"], sa_v2["soft"]),
+                         ("serviceAccounts", "name", "deleteServiceAccount", True))
+        self.assertIs(sa_v2["deleter"], wz._reap_service_account)
+
+        pol = wz._reap_handler("CICDScanPolicy")
+        self.assertEqual((pol["list"], pol["filter"], pol["delete"], pol["delete_select"]),
+                         ("cicdScanPolicies", "names", "deleteCICDScanPolicy", "id"))
+
+        live = ["p1"]
+        sent = []
+
+        def fake_gql(_tok, _dc, doc, variables=None):
+            sent.append((doc, variables))
+            if "deleteCICDScanPolicy" in doc:
+                live.remove(variables["id"])
+                return {"deleteCICDScanPolicy": {"id": variables["id"]}}, []
+            nodes = [{"id": i, "name": "lab-s1-pol"} for i in live]
+            return {"cicdScanPolicies": {"nodes": nodes, "pageInfo": {"hasNextPage": False}}}, []
+
+        with mock.patch.object(_owner("_gql"), "_gql", side_effect=fake_gql), \
+             contextlib.redirect_stdout(io.StringIO()):
+            outcome, review = wz._reap_one("tok", "dc", "CreateCICDScanPolicy", "lab-s1-pol", True, "lab-s1")
+        self.assertEqual((outcome, review, live), (wz.REMOVED, None, []))
+        self.assertTrue(any("deleteCICDScanPolicy(input: { id: $id }) { id }" in d for d, _ in sent))
+
     def test_reap_one_treats_an_already_gone_resource_as_absent(self):
         # The reap window overlaps by design, so a second pass over a reaped session finds the audit
         # Create with no resource behind it. That must not need review, and must not keep the user.
