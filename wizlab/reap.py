@@ -119,10 +119,19 @@ def _reap_integration_or_uniform(tok, dc, h, rid, name):
                             f"still present after deleting its integration {owner.get('name')!r}")
 
 
+_SERVICE_ACCOUNT_OVERRIDE = {
+    "list": "serviceAccounts", "filter": "name", "soft": True,
+    "delete": "deleteServiceAccount", "deleter": _reap_service_account,
+}
+
 _REAP_OVERRIDES = {
     "Connector": {"select": "id name type { id } outpost { name }"},
-    "ServiceAccount": {"list": "serviceAccounts", "filter": "name", "soft": True,
-                       "deleter": _reap_service_account},
+    "ServiceAccount": _SERVICE_ACCOUNT_OVERRIDE,
+    # `createServiceAccountV2` writes a standard ServiceAccount; no `*V2` list or delete field exists.
+    "ServiceAccountV2": _SERVICE_ACCOUNT_OVERRIDE,
+    # List field uses lowercase `cicd`; `deleteCICDScanPolicy` returns `{ id }`, not `{ _stub }`.
+    "CICDScanPolicy": {"list": "cicdScanPolicies", "filter": "names",
+                       "delete": "deleteCICDScanPolicy", "delete_select": "id"},
     "Outpost": {"deleter": _reap_outpost},
 }
 
@@ -147,7 +156,8 @@ def _plural(x):
 def _reap_handler(x):
     o = _REAP_OVERRIDES.get(x, {})
     return {"list": o.get("list", _plural(x)), "filter": o.get("filter", "search"),
-            "delete": "delete" + x, "soft": o.get("soft", False), "deleter": o.get("deleter"),
+            "delete": o.get("delete", "delete" + x), "delete_select": o.get("delete_select", "_stub"),
+            "soft": o.get("soft", False), "deleter": o.get("deleter"),
             "select": o.get("select", "id name")}
 
 
@@ -220,7 +230,8 @@ def _delete_verified(tok, dc, h, rid, name, doc, oid, residue):
 
 
 def _reap_delete_uniform(tok, dc, h, rid, name):
-    return _delete_verified(tok, dc, h, rid, name, core._delete_doc(h["delete"]), rid, "still present after delete")
+    doc = core._delete_doc(h["delete"], h.get("delete_select", "_stub"))
+    return _delete_verified(tok, dc, h, rid, name, doc, rid, "still present after delete")
 
 
 def _reap_delete(tok, dc, h, rid, name):
@@ -234,6 +245,15 @@ def _reap_delete(tok, dc, h, rid, name):
 
 _SCHEMA_ERR = ("no such field", "no such list field", "cannot query field", "not defined by type", "unknown argument")
 _OUTCOME_RANK = (ABSENT, REMOVED, UNKNOWN, DEFERRED, OPERATOR, FAILED)
+# External tracks on shared Okta tenants authenticate as `lab-<sid>@` but name objects
+# `labuser<6 digits>` followed by `-`, `_`, ` `, or end. Audit entries omit created ids, so accept
+# this prefix only when uniquely matched; >1 stays UNKNOWN (REVIEW) to avoid deleting on a
+# 6-digit collision.
+_ALT_OWNED_RE = re.compile(r"^labuser\d{6}(?:$|[-_ ])")
+
+
+def _audit_owned(name, stem, count):
+    return core._owned(name, stem) or (count == 1 and bool(_ALT_OWNED_RE.match(name)))
 
 
 def _reap_delete_ids(tok, dc, h, action, x, ids, name, commit):
@@ -269,7 +289,7 @@ def _reap_one(tok, dc, action, name, commit, stem=""):
         # or the learner deleted it themselves. The audit entry survives the resource either way.
         print(f"absent {x} {name!r}")
         return ABSENT, None
-    if not core._owned(name, stem):
+    if not _audit_owned(name, stem, len(ids)):
         # Audit entries carry `actionParameters = {input, selection}` with no created id, so deleting
         # a non-stem name by exact match could delete another learner's object regardless of count.
         tag = ids[0][:8] if len(ids) == 1 else f"{len(ids)} matches"
